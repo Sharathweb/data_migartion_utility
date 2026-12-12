@@ -5,7 +5,7 @@ import { useImportWizard } from "../hooks/useImportWizard";
 import { Button, EmptyState, ErrorBanner, PageHeading, StatusBadge } from "../components/AppShell";
 
 export default function Dashboard() {
-  const { navigate, job, setStep, step, setJob, clearWizard } = useImportWizard();
+  const { navigate, job, setStep, step, setJob, setReport, clearWizard } = useImportWizard();
   const [items, setItems] = useState<ImportHistoryEntry[]>([]);
   const [totalImports, setTotalImports] = useState<number | null>(null);
   const [loading, setLoading] = useState(true);
@@ -22,7 +22,7 @@ export default function Dashboard() {
     {job && <section className="resume-card"><div className="resume-symbol">↗</div><div className="resume-copy"><div className="eyebrow">PICK UP WHERE YOU LEFT OFF</div><strong>{job.filename}</strong><span>{job.row_count.toLocaleString()} rows · Company #{job.company_id} · Step {step} of 10</span></div><Button variant="secondary" onClick={() => navigate("/import")}>Resume import <span>→</span></Button></section>}
     <section className="section-block"><div className="section-heading"><div><h2>Recent imports</h2><p>The latest spreadsheet jobs in your workspace.</p></div><button className="text-link" onClick={() => navigate("/history")}>View history <span>→</span></button></div>
       {historyError && <ErrorBanner>{historyError}</ErrorBanner>}
-      {loading ? <div className="table-placeholder">Loading imports…</div> : !historyError && items.length ? <HistoryTable items={items} onOpen={async id => { try { const detail = await getImportJob(id); setJob(detail); setStep(10); navigate("/import"); } catch (cause) { setHistoryError(cause instanceof Error ? cause.message : "Could not open this import."); } }} /> : !historyError && <EmptyState icon="▤" title="No imports yet" detail="Create your first import to see activity here." action={<Button onClick={() => { clearWizard(); navigate("/import"); }}>Start an import</Button>} />}
+      {loading ? <div className="table-placeholder">Loading imports…</div> : !historyError && items.length ? <HistoryTable items={items} onOpen={async id => { try { const detail = await getImportJob(id); setJob(detail); setReport(detail.run_report); setStep(10); navigate("/import"); } catch (cause) { setHistoryError(cause instanceof Error ? cause.message : "Could not open this import."); } }} /> : !historyError && <EmptyState icon="▤" title="No imports yet" detail="Create your first import to see activity here." action={<Button onClick={() => { clearWizard(); navigate("/import"); }}>Start an import</Button>} />}
     </section>
     <div className="footer-note"><span>✦</span> Data stays in your environment. No credentials are stored in this frontend.</div>
   </div>;

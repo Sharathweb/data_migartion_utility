@@ -57,6 +57,7 @@ export function ImportWizardProvider({ children }: { children: ReactNode }) {
         const isFinished = ["completed", "partially_completed", "completed_with_errors", "failed"].includes(detail.status);
         update({
           companyId: detail.company_id,
+          report: detail.run_report,
           ...(isFinished ? { step: 10, completed: [...new Set([...persisted.completed, 9 as WizardStep])] } : {}),
         });
         setRehydrateError(null);

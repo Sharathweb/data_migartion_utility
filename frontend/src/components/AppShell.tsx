@@ -33,7 +33,11 @@ export function PageHeading({ eyebrow, title, subtitle, action }: { eyebrow: str
 }
 
 export function StatusBadge({ status }: { status: string }) {
-  const kind = status.toLowerCase().includes("fail") || status.includes("error") ? "danger" : status.includes("complete") || status === "validated" ? "success" : status === "running" ? "info" : "neutral";
+  const normalized = status.toLowerCase().replaceAll(" ", "_");
+  const kind = ["partially_completed", "completed_with_errors"].includes(normalized) ? "warning"
+    : ["failed", "error", "validation_failed"].includes(normalized) ? "danger"
+    : ["completed", "created", "validated", "dry_run_completed"].includes(normalized) ? "success"
+    : normalized === "running" ? "info" : "neutral";
   return <span className={`badge ${kind}`}><i />{status.replaceAll("_", " ")}</span>;
 }
 

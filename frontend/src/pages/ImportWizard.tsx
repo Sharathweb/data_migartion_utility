@@ -9,6 +9,8 @@ import { useAsyncAction } from "../hooks/useAsyncAction";
 import { useImportWizard } from "../hooks/useImportWizard";
 import { type WizardStep } from "../context/ImportWizardState";
 import { Tooltip } from "../components/Tooltip";
+import { PartnerNormalizer } from "../components/PartnerNormalizer";
+import { normalizePartners, normalizedFile, type NormalizedPartners } from "../utils/normalizePartners";
 import { ImportTour } from "../components/ImportTour";
 import { importProgress } from "../utils/importProgress";
 import { isFinishedStatus } from "../context/jobResume";
@@ -18,10 +20,11 @@ import { ContactsTemplate, PartnerWorkflowGuidance, ParentRecoveryNotice } from 
 import { analyzePartnerRows, hasMissingParentMessage } from "../utils/partnerGuidance";
 import { readPartnerPreview } from "../utils/partnerFilePreview";
 import type { ImportSampleRow } from "../types/import";
+import { ValidationActions, ValidationFooter } from "../components/ValidationActions";
 import { TagBlockerCallout, ValidationBadge } from "../components/ValidationGuidance";
 import { isMissingTagIssue, isTagRecoveryIssue, validationOutcome } from "../utils/tagValidation";
 import { ColumnMappingReview } from "../components/ColumnMappingReview";
-import { initialMapping, mappingProblems, isKnownDataType, targetFields, type MappingDecision, type MappingDraft } from "../utils/fieldMapping";
+import { initialMapping, mappingProblems, canAssignTarget, wireTarget, submissionMapping, isKnownDataType, type MappingDecision, type MappingDraft } from "../utils/fieldMapping";
 import type { ContactRole, ImportDataType, CategoryMappingEntry, CategoryMappingsResponse, Company, ImportReport, OdooUomItem, UomMappingEntry, UomMappingsResponse, ValidationReport } from "../types/import";
 
 
@@ -35,6 +38,9 @@ function WizardContent() {
   const [companyLoading, setCompanyLoading] = useState(true);
   const [companyError, setCompanyError] = useState("");
   const [file, setFile] = useState<File | null>(null);
+  const [normalization, setNormalization] = useState<{
+    original: File; normalized: File; result: NormalizedPartners; role: Exclude<ContactRole, null>; sheet: string | null; applied: boolean;
+  } | null>(null);
   const [sheetName, setSheetName] = useState("");
   const [partnerPreview, setPartnerPreview] = useState<{ file: File; sheet: string; rows: ImportSampleRow[] } | null>(null);
   const [csvRecoveryJobId, setCsvRecoveryJobId] = useState<string | null>(null);
@@ -107,6 +113,17 @@ function WizardContent() {
   const isFinished = Boolean(job && ["completed", "partially_completed", "completed_with_errors", "failed"].includes(job.status));
   const runPrerequisiteReason = !dryRun ? "A successful dry run is required before final import." : job?.status !== "dry_run_completed" ? `This job is currently "${job?.status ?? "unknown"}"; the backend requires "dry_run_completed" before it can run.` : runConflictNeedsRefresh ? "The previous run request returned 409. Refresh the job status before another attempt." : "";
 
+  const normalizeAction = useAsyncAction(async () => {
+    if (!file || !contactRole) throw new Error("Select a file and contact role first.");
+    const original = normalization?.normalized === file ? normalization.original : file;
+    const sheet = normalization?.normalized === file ? normalization.sheet : sheetName || null;
+    const rows = await readPartnerPreview(original, sheet, true);
+    if (!rows.length) throw new Error("No rows could be read from this worksheet.");
+    const headers = Array.from(new Set(rows.flatMap(row => Object.keys(row))));
+    const result = normalizePartners(rows, headers, contactRole);
+    setNormalization({ original, normalized: normalizedFile(original, result), result, role: contactRole, sheet, applied: false });
+  });
+
   const uploadAction = useAsyncAction(async (selected: File, selectedSheet: string | null = null) => {
     if (!companyId) throw new Error("Select a company before uploading.");
     setMappingEdit(null); setCsvRecoveryJobId(null);
@@ -114,11 +131,38 @@ function WizardContent() {
     setJob(result); setFile(selected); setSheetName(selectedSheet ?? result.selected_sheet ?? result.sheet_names[0] ?? ""); setMappingEdit(initialMapping(result)); setValidationEdit({ jobId: result.id, report: result.validation }); setSavedReport(null); setSavedDryRun(null); setUomData(null); setUomDraft({}); setUomLoadError(null); setCategories(null); setCategoryDraft({}); setCategoryLoadError(null); setRunConflictMessage(""); setRunConflictNeedsRefresh(false); setPage(0); resetCompleted([1, 2]); setStep(3); setError("");
     return result;
   });
+  const applyNormalizedFile = async () => {
+    if (!normalization || normalization.role !== contactRole) return;
+    if (step === 3) {
+      const uploaded = await uploadAction.run(normalization.normalized);
+      if (!uploaded) return;
+    } else setFile(normalization.normalized);
+    setNormalization({ ...normalization, applied: true });
+  };
+  const resetNormalization = async () => {
+    if (!normalization) return;
+    if (step === 3 && normalization.applied) {
+      const uploaded = await uploadAction.run(normalization.original, normalization.sheet);
+      if (!uploaded) return;
+    } else {
+      setFile(normalization.original);
+      setSheetName(normalization.sheet ?? "");
+    }
+    setNormalization(null);
+    normalizeAction.clearError();
+  };
+  const normalizationPanel = isContacts && (step === 2 || step === 3) && <PartnerNormalizer
+    roleLabel={ROLE_OPTIONS.find(option => option.value === contactRole)?.label ?? "Contact"}
+    available={Boolean(file && contactRole)} pending={normalizeAction.isPending || uploadAction.isPending}
+    result={normalization?.role === contactRole ? normalization.result : null}
+    applied={Boolean(normalization?.applied)} onNormalize={() => void normalizeAction.run()}
+    onUse={() => void applyNormalizedFile()} onReset={() => void resetNormalization()} />;
+
   const mappingAction = useAsyncAction(async () => {
     if (!job || !draft || !isKnownDataType(job.data_type)) throw new Error("Upload a supported spreadsheet first.");
     const issues = mappingProblems(job.headers, draft.mapping, job.data_type);
-    if (issues.missing.length || issues.duplicates.length || issues.invalid.length || issues.duplicateHeaders.length) throw new Error("Resolve mapping problems before confirming.");
-    await updateColumnMapping(job.id, { mapping: draft.mapping });
+    if (issues.missing.length || issues.invalid.length || issues.duplicateHeaders.length) throw new Error("Resolve mapping problems before confirming.");
+    await updateColumnMapping(job.id, { mapping: submissionMapping(draft) });
     const refreshed = await getImportJob(job.id);
     setJob(refreshed); setMappingEdit(initialMapping(refreshed)); setFocusCategory(false); setValidationEdit(null);
     setSavedDryRun(null); setSavedReport(null); resetCompleted([1, 2, 3, 4]); setStep(job.data_type === "contacts" ? 7 : 5);
@@ -221,16 +265,16 @@ function WizardContent() {
     if (next <= step || completed.includes(previous)) { setStep(next); setError(""); }
   };
   const next = (current: WizardStep) => { markComplete(current); setStep(Math.min(10, current + 1) as WizardStep); setError(""); };
-  const setFileFromInput = (selected: File | null) => { if (!selected) return; setError(""); if (!/\.(xlsx|csv)$/i.test(selected.name)) { setError("This file type isn’t supported by the API. Choose a .xlsx or .csv file."); return; } setSheetName(""); setFile(selected); };
+  const setFileFromInput = (selected: File | null) => { if (!selected) return; setError(""); setNormalization(null); normalizeAction.clearError(); if (!/\.(xlsx|csv)$/i.test(selected.name)) { setError("This file type isn’t supported by the API. Choose a .xlsx or .csv file."); return; } setSheetName(""); setFile(selected); };
   const onDrop = (event: DragEvent<HTMLDivElement>) => { event.preventDefault(); setDragging(false); setFileFromInput(event.dataTransfer.files[0] ?? null); };
   const changeMapping = (column: string, field: string | null, decision?: MappingDecision) => {
     if (!job || !draft) return;
-    if (field && (!targetFields(job.data_type).includes(field)
-      || job.headers.some(other => other !== column && draft.mapping[other] === field))) return;
+    if (field && !canAssignTarget(job.data_type, field)) return;
     const decisions = { ...draft.decisions };
     if (decision) decisions[column] = decision;
     else delete decisions[column];
-    setMappingEdit({ ...draft, mapping: { ...draft.mapping, [column]: field }, decisions });
+    setMappingEdit({ ...draft, mapping: { ...draft.mapping, [column]: field }, decisions,
+      preferredSources: field ? { ...draft.preferredSources, [wireTarget(job.data_type, field)]: column } : draft.preferredSources });
     setSavedDryRun(null);
     setSavedReport(null);
     resetCompleted([1, 2, 3]);
@@ -240,7 +284,7 @@ function WizardContent() {
   const currentJob = job;
   const currentSheet = currentJob?.selected_sheet ?? currentJob?.sheet_names[0] ?? "";
 
-  const commonErrors = [error, rehydrateError, uploadAction.error?.message, mappingAction.error?.message, uomAction.error?.message, categoryAction.error?.message, validateAction.error?.message, dryRunAction.error?.message, runAction.error?.message, refreshConflictAction.error?.message, downloadAction.error?.message].filter(Boolean);
+  const commonErrors = [normalizeAction.error?.message, error, rehydrateError, uploadAction.error?.message, mappingAction.error?.message, uomAction.error?.message, categoryAction.error?.message, validateAction.error?.message, dryRunAction.error?.message, runAction.error?.message, refreshConflictAction.error?.message, downloadAction.error?.message].filter(Boolean);
   const issueRows = validation?.issues.filter(issue => issueFilter === "all" || issue.severity === issueFilter) ?? [];
   const detailPageSize = 10;
   const issuePageCount = Math.max(1, Math.ceil(issueRows.length / detailPageSize));
@@ -277,7 +321,7 @@ function WizardContent() {
           <option value="products">Products</option><option value="contacts">Contacts</option>
         </select></div>
         {dataType === "contacts" && <div className="form-field"><label htmlFor="contact-role">CONTACT ROLE</label>
-          <select id="contact-role" value={contactRole ?? ""} onChange={event => setContactRole((event.target.value || null) as ContactRole)}>
+          <select id="contact-role" value={contactRole ?? ""} onChange={event => { setNormalization(null); setContactRole((event.target.value || null) as ContactRole); }}>
             {contactRole === null && <option value="">Select a role…</option>}
             {ROLE_OPTIONS.map(role => <option key={role.value} value={role.value}>{role.label}</option>)}
           </select>
@@ -287,13 +331,15 @@ function WizardContent() {
       {step === 2 && <section className="step-panel"><StepTitle tour="upload" number={displayNumber(2)} title="Upload your spreadsheet" subtitle={isContacts ? "Add a contacts workbook or CSV to get started." : "Add a product workbook or comma-separated file to get started."} />
         <div className={`drop-zone ${dragging ? "dragging" : ""}`} onDragOver={event => { event.preventDefault(); setDragging(true); }} onDragLeave={() => setDragging(false)} onDrop={onDrop} onClick={() => inputRef.current?.click()} role="button" tabIndex={0} onKeyDown={event => { if (event.key === "Enter" || event.key === " ") inputRef.current?.click(); }}><input ref={inputRef} type="file" accept=".xlsx,.csv,.xls" hidden onChange={event => setFileFromInput(event.target.files?.[0] ?? null)} /><span className="upload-cloud">↑</span><strong>Drop your file here, or <em>browse</em></strong><small>Accepted by the API: .XLSX and .CSV · Maximum size is enforced by the server</small><small className="format-unavailable">.XLS files are not supported by this backend.</small></div>
         {isContacts && <><ContactsTemplate /><PartnerWorkflowGuidance /></>}
-        {file && <div className="selected-file"><span className="file-mini">▤</span><div><strong>{file.name}</strong><small>{formatBytes(file.size)} · Ready to upload</small></div><button aria-label="Remove selected file" onClick={() => setFile(null)}>×</button></div>}
+        {normalizationPanel}
+        {file && <div className="selected-file"><span className="file-mini">▤</span><div><strong>{file.name}</strong><small>{formatBytes(file.size)} · Ready to upload</small></div><button aria-label="Remove selected file" onClick={() => { setFile(null); setNormalization(null); }}>×</button></div>}
         {uploadAction.isPending && <div className="upload-progress"><div className="progress-label"><span>Uploading and analyzing spreadsheet</span><span className="loading-dots">● ● ●</span></div><div className="progress-bar"><i /></div><small>Parsing columns and generating field suggestions…</small></div>}
         <div className="step-actions"><Button variant="secondary" onClick={() => setStep(1)}>← Back</Button><Button disabled={!file || !companyId || uploadAction.isPending} onClick={() => file && void uploadAction.run(file)}>{uploadAction.isPending ? "Uploading…" : "Upload spreadsheet →"}</Button></div>
       </section>}
       {step === 3 && currentJob && <section className="step-panel wide-panel"><StepTitle number={displayNumber(3)} title="Preview your data" subtitle="Make sure the spreadsheet has been parsed as expected before mapping fields." /><div className="preview-meta"><div className="preview-stat"><small>FILE</small><strong>▤ {currentJob.filename}</strong></div><div className="preview-stat"><small>RECORDS</small><strong>{currentJob.row_count.toLocaleString()} rows</strong></div><div className="preview-stat"><small>COLUMNS</small><strong>{currentJob.headers.length} detected</strong></div><div className="preview-stat"><small>PARSE STATUS</small><StatusBadge status={currentJob.status} /></div></div>
-        {currentJob.sheet_names.length > 1 && <div className="sheet-control"><label htmlFor="sheet-select">WORKSHEET</label><select id="sheet-select" value={sheetName || currentSheet} onChange={event => setSheetName(event.target.value)}>{currentJob.sheet_names.map(name => <option key={name}>{name}</option>)}</select><span>Re-upload to process a different worksheet.</span><Button variant="secondary" disabled={!file || (sheetName || currentSheet) === currentJob.selected_sheet || uploadAction.isPending} onClick={() => file && void uploadAction.run(file, sheetName || currentSheet)}>Reprocess sheet</Button></div>}
+        {currentJob.sheet_names.length > 1 && <div className="sheet-control"><label htmlFor="sheet-select">WORKSHEET</label><select id="sheet-select" value={sheetName || currentSheet} onChange={event => { setSheetName(event.target.value); setNormalization(null); }}>{currentJob.sheet_names.map(name => <option key={name}>{name}</option>)}</select><span>Re-upload to process a different worksheet.</span><Button variant="secondary" disabled={!file || (sheetName || currentSheet) === currentJob.selected_sheet || uploadAction.isPending} onClick={() => file && void uploadAction.run(file, sheetName || currentSheet)}>Reprocess sheet</Button></div>}
         {isContacts && partnerAnalysis.mixed && <PartnerWorkflowGuidance />}
+        {normalizationPanel}
         <div className="table-shell preview-table"><table><thead><tr><th>#</th>{currentJob.headers.map(header => <th key={header}>{header}</th>)}</tr></thead><tbody>{pagedSample.map((row, rowIndex) => <tr key={rowIndex}><td className="row-index">{page * pageSize + rowIndex + 1}</td>{currentJob.headers.map(header => <td key={header}>{String(row[header] ?? "—")}</td>)}</tr>)}</tbody></table></div><div className="pagination compact"><span>Preview rows {currentJob.sample_rows.length ? page * pageSize + 1 : 0}–{Math.min((page + 1) * pageSize, currentJob.sample_rows.length)} of {currentJob.sample_rows.length} sample rows <i>·</i> {currentJob.row_count.toLocaleString()} total</span><div><Button variant="secondary" disabled={page === 0} onClick={() => setPage(page - 1)}>←</Button><span className="page-indicator">{page + 1} / {samplePageCount}</span><Button variant="secondary" disabled={page + 1 >= samplePageCount} onClick={() => setPage(page + 1)}>→</Button></div></div>
         <div className="step-actions"><Button variant="secondary" onClick={() => setStep(2)}>← Back</Button><Button onClick={() => next(3)}>Looks good, continue →</Button></div></section>}
       {step === 3 && !currentJob && <MissingJob onUpload={() => setStep(2)} />}
@@ -310,7 +356,10 @@ function WizardContent() {
       {step === 6 && !currentJob && <MissingJob onUpload={() => setStep(2)} />}
       {step === 7 && currentJob && <section className="step-panel wide-panel"><StepTitle tour="validation" number={displayNumber(7)} title={isContacts ? "Validate contact data" : "Validate product data"} subtitle="Check required fields and verify records against the selected Odoo company." />{isContacts && partnerAnalysis.mixed && <PartnerWorkflowGuidance />}
         {tagBlocker && <TagBlockerCallout onBack={() => { setFocusCategory(true); setStep(4); }} />}
-        <div className="validation-intro"><div className="validation-shield">✓</div><div><strong>Ready to validate</strong><p>Validation checks mapped data and Odoo references. Row-level issues can still be reviewed and partial imports can continue to a dry run.</p></div></div><div className="step-actions validate-actions"><Button variant="secondary" onClick={() => setStep(isContacts ? 4 : 6)}>← Back</Button><Button disabled={validateAction.isPending || !mappingReady} tip="Check mapped rows for errors and warnings without writing to Odoo." onClick={() => void validateAction.run()}>{validateAction.isPending ? "Checking data…" : validation ? "Run validation again" : "Run validation →"}</Button>{isContacts && validation && ["validated", "validation_failed", "dry_run_completed"].includes(currentJob.status) && <Button disabled={validateAction.isPending} onClick={() => setStep(8)}>Continue to dry run →</Button>}</div>{validation && <><div className="summary-cards"><Summary label="TOTAL ROWS" value={validation.total_rows} accent="purple" /><Summary label="VALID ROWS" value={validation.valid_rows} accent="green" /><Summary label="ERROR ROWS" value={validation.error_rows} accent="red" /><Summary label="WARNING ROWS" value={validation.warning_rows} accent="amber" /></div><div className="table-toolbar"><div><h3>Validation issues</h3><p>{validation.error_count} errors · {validation.warning_count} warnings</p></div><select value={issueFilter} onChange={event => { setIssueFilter(event.target.value as typeof issueFilter); setIssuePage(0); }}><option value="all">All issues</option><option value="error">Errors only</option><option value="warning">Warnings only</option></select></div>{issueRows.length ? <div className="table-shell"><table><thead><tr><th>ROW</th><th>{isContacts ? "REFERENCE / MATCHING KEY" : "SKU"}</th><th>FIELD</th><th>SEVERITY</th><th>MESSAGE</th></tr></thead><tbody>{visibleIssues.map((issue, index) => <tr key={`${issue.row_number}-${issue.field}-${issuePage}-${index}`}><td>#{issue.row_number}</td><td>{issue.sku ?? "—"}</td><td><code>{issue.field}</code></td><td><span className={`severity ${issue.severity}`}>{issue.severity}</span></td><td>{issue.message}</td></tr>)}</tbody></table>{issueRows.length > detailPageSize && <MiniPagination page={issuePage} pageCount={issuePageCount} onChange={setIssuePage} />}</div> : <div className="success-strip">✓ No issues found for the current validation.</div>}<div className="validation-next"><span>{validation.error_rows ? "You can still continue. Dry run will show which rows can be imported." : "Validation looks clean. Continue to a read-only dry run."}</span><Button disabled={!["validated", "validation_failed", "dry_run_completed"].includes(currentJob.status)} onClick={() => { markComplete(7); setStep(isContacts ? 7 : 8); }}>Continue to dry run →</Button></div></>}</section>}
+        <div className="validation-intro"><div className="validation-shield">✓</div><div><strong>Ready to validate</strong><p>Validation checks mapped data and Odoo references. Row-level issues can still be reviewed and partial imports can continue to a dry run.</p></div></div><ValidationActions pending={validateAction.isPending} ready={mappingReady} validated={Boolean(validation)}
+          onBack={() => setStep(isContacts ? 4 : 6)} onValidate={() => void validateAction.run()} />{validation && <><div className="summary-cards"><Summary label="TOTAL ROWS" value={validation.total_rows} accent="purple" /><Summary label="VALID ROWS" value={validation.valid_rows} accent="green" /><Summary label="ERROR ROWS" value={validation.error_rows} accent="red" /><Summary label="WARNING ROWS" value={validation.warning_rows} accent="amber" /></div><div className="table-toolbar"><div><h3>Validation issues</h3><p>{validation.error_count} errors · {validation.warning_count} warnings</p></div><select value={issueFilter} onChange={event => { setIssueFilter(event.target.value as typeof issueFilter); setIssuePage(0); }}><option value="all">All issues</option><option value="error">Errors only</option><option value="warning">Warnings only</option></select></div>{issueRows.length ? <div className="table-shell"><table><thead><tr><th>ROW</th><th>{isContacts ? "REFERENCE / MATCHING KEY" : "SKU"}</th><th>FIELD</th><th>SEVERITY</th><th>MESSAGE</th></tr></thead><tbody>{visibleIssues.map((issue, index) => <tr key={`${issue.row_number}-${issue.field}-${issuePage}-${index}`}><td>#{issue.row_number}</td><td>{issue.sku ?? "—"}</td><td><code>{issue.field}</code></td><td><span className={`severity ${issue.severity}`}>{issue.severity}</span></td><td>{issue.message}</td></tr>)}</tbody></table>{issueRows.length > detailPageSize && <MiniPagination page={issuePage} pageCount={issuePageCount} onChange={setIssuePage} />}</div> : <div className="success-strip">✓ No issues found for the current validation.</div>}<ValidationFooter contacts={isContacts} hasErrors={validation.error_rows > 0}
+          disabled={validateAction.isPending || !["validated", "validation_failed", "dry_run_completed"].includes(currentJob.status)}
+          onContinue={() => { markComplete(7); setStep(8); }} /></>}</section>}
       {step === 7 && !currentJob && <MissingJob onUpload={() => setStep(2)} />}
       {step === 8 && currentJob && <section className="step-panel wide-panel"><StepTitle tour="dryrun" number={displayNumber(8)} title="Preview the import" subtitle="The dry run reads Odoo records and classifies changes without writing anything." />{!dryRun ? <><div className="dryrun-callout"><span className="dryrun-icon">◉</span><div><strong>Read-only preview</strong><p>No records are created or updated during this step. Review every proposed action before continuing.</p></div></div><div className="step-actions"><Button variant="secondary" onClick={() => setStep(7)}>← Back</Button><Button disabled={dryRunAction.isPending || !["validated", "validation_failed", "dry_run_completed"].includes(currentJob.status)} tip="Preview proposed creates, updates and skipped rows without writing to Odoo." onClick={() => void dryRunAction.run()}>{dryRunAction.isPending ? "Checking Odoo records…" : "Run dry run →"}</Button></div></> : <><div className="summary-cards four"><Summary label="TOTAL RECORDS" value={dryRun.total_rows} accent="purple" /><Summary label="CREATE" value={dryRun.create_count} accent="green" /><Summary label="UPDATE" value={dryRun.update_count} accent="blue" /><Summary label="SKIP" value={dryRun.skip_count} accent="red" /><Summary label="WARNING" value={dryRun.warning_count} accent="amber" /><Summary label="ERROR" value={dryRun.error_count} accent="red" /></div><div className="table-toolbar"><div><h3>Row-by-row preview</h3><p>{dryRun.total_rows} records classified · {dryRun.error_count} row-level errors{dryRun.items.length < dryRun.total_rows ? " · Only session-retained rows are available after refresh; refresh the dry run to fetch the full preview" : ""}</p></div><Button variant="secondary" tip="Preview proposed creates, updates and skipped rows without writing to Odoo." onClick={() => void dryRunAction.run()}>↻ Refresh preview</Button></div><div className="table-shell dryrun-table"><table><thead><tr><th>ROW</th>{isContacts ? <><th>CONTACT</th><th>REFERENCE</th></> : <th>PRODUCT / SKU</th>}<th>ACTION</th><th>{isContacts ? "MATCHED ODOO CONTACT" : "MATCHED ODOO PRODUCT"}</th><th>REASON &amp; WARNINGS</th><th>FIELDS TO APPLY</th></tr></thead><tbody>{visibleDryRunItems.map(item => <tr key={item.row_number}><td>#{item.row_number}</td>{isContacts ? <><td><strong>{item.product_name ?? "—"}</strong></td><td>{item.sku ?? "—"}<small className="table-sub">Matching key</small></td></> : <td><strong>{item.product_name ?? "—"}</strong><small className="table-sub">{item.sku ?? "No SKU"}</small></td>}<td><ActionBadge action={item.action} /></td><td>{item.matched_odoo_name ? <>{item.matched_odoo_name}<small className="table-sub">ID {item.matched_odoo_id}</small></> : "—"}</td><td>{item.reason}{item.warnings.length > 0 && <small className="table-warning">⚠ {item.warnings.join(" · ")}</small>}</td><td><details><summary>{Object.keys(item.fields_to_apply).length} fields</summary><pre>{JSON.stringify(item.fields_to_apply, null, 2)}</pre></details></td></tr>)}</tbody></table>{dryRun.items.length > detailPageSize && <MiniPagination page={dryRunPage} pageCount={dryRunPageCount} onChange={setDryRunPage} />}</div><div className="step-actions"><Button variant="secondary" onClick={() => { setSavedDryRun(null); setStep(7); }}>← Back</Button><Button onClick={() => { markComplete(8); setStep(9); }}>Review final confirmation →</Button></div>{dryRun.skip_count > 0 && <div className="notice warning"><span>!</span><div><strong>{dryRun.skip_count} row(s) will be skipped</strong><p>{dryRun.error_count > 0 ? `${dryRun.error_count} row(s) contain row-level errors. ` : ""}Skipped and error rows do not block the backend from importing eligible rows after job prerequisites pass. Review the rows above before continuing.</p></div></div>}</>}</section>}
       {step === 8 && !currentJob && <MissingJob onUpload={() => setStep(2)} />}

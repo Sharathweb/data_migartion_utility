@@ -2,7 +2,7 @@ import type { ImportSampleRow } from "../types/import";
 import { parsePreviewCsv } from "./partnerGuidance";
 
 // Local preview only. The server remains the authority for parsing and validation.
-async function workbookRows(file: File, sheetName?: string | null): Promise<ImportSampleRow[]> {
+async function workbookRows(file: File, sheetName?: string | null, strictHeaders = false): Promise<ImportSampleRow[]> {
   const bytes = new Uint8Array(await file.arrayBuffer());
   const view = new DataView(bytes.buffer);
   let end = bytes.length - 22;
@@ -56,18 +56,24 @@ async function workbookRows(file: File, sheetName?: string | null): Promise<Impo
   });
   if (!rows.length) return [];
   const headers = new Map(cells(rows[0]).map(([col, value]) => [col, value.trim()]));
+  if (strictHeaders && rows.slice(1).some(row => cells(row).some(([col, value]) => !headers.has(col) && Boolean(value)))) {
+    throw new Error("A row contains values without a header. Name every column before normalizing.");
+  }
+  if (strictHeaders && (Array.from(headers.values()).some(h => !h) || new Set(headers.values()).size !== headers.size)) {
+    throw new Error("Rename empty or duplicate spreadsheet headers before normalizing.");
+  }
   return rows.slice(1).map(row => Object.fromEntries(cells(row).filter(([col]) => headers.has(col))
     .map(([col, value]) => [headers.get(col)!, value]))).filter(row => Object.values(row).some(Boolean));
 }
 
-export async function readPartnerPreview(file: File, sheetName?: string | null): Promise<ImportSampleRow[]> {
+export async function readPartnerPreview(file: File, sheetName?: string | null, strictHeaders = false): Promise<ImportSampleRow[]> {
   if (/\.csv$/i.test(file.name)) {
     const bytes = await file.arrayBuffer();
     let source: string;
     try { source = new TextDecoder("utf-8", { fatal: true }).decode(bytes); }
     catch { source = new TextDecoder("windows-1252").decode(bytes); }
-    return parsePreviewCsv(source);
+    return parsePreviewCsv(source, strictHeaders);
   }
-  if (/\.xlsx$/i.test(file.name)) return workbookRows(file, sheetName);
+  if (/\.xlsx$/i.test(file.name)) return workbookRows(file, sheetName, strictHeaders);
   return [];
 }

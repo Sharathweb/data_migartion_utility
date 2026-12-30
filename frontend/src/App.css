@@ -3018,3 +3018,19 @@ button:disabled {
 @media (prefers-reduced-motion: reduce) {
   .control-tooltip { animation: none; }
 }
+
+.validate-actions { justify-content: space-between; }
+.validate-actions > .tooltip-anchor { margin-left: auto; }
+.shared-target-note { grid-column: 1 / -1; color: var(--muted); font-size: 12px; }
+.shared-target-note .mapping-status { color: var(--amber); background: var(--warning-bg); }
+
+.normalize-panel { margin: 16px 0; }
+.normalize-panel > p, .normalize-summary p { color: var(--muted); font-size: 13px; }
+.normalize-summary { margin-top: 10px; }
+.normalize-summary ul { margin: 8px 0; padding-left: 20px; font-variant-numeric: tabular-nums; }
+.normalize-summary details { margin: 8px 0; }
+.normalize-actions { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-top: 12px; }
+
+.mapping-alias-note { grid-column: 1 / -1; color: var(--muted); font-size: 12px; }
+.mapping-row select { color: var(--text); opacity: 1; }
+.mapping-row select option { color: var(--text); background: var(--surface); }

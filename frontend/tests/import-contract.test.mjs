@@ -123,7 +123,7 @@ test("partner workbook headers map conservatively without product fields or dupl
   const mapping = fields.autoMapping(headers, "contacts");
   for (const header of ["external_id", "type", "customer_rank", "supplier_rank", "company_name"]) assert.equal(mapping[header], null);
   for (const header of ["ref", "name", "company_type", "email", "phone", "street", "street2", "city", "zip", "vat"]) assert.equal(mapping[header], header);
-  assert.equal(mapping.parent_ref, "parent_id");
+  assert.equal(mapping.parent_ref, null);
   assert.equal(mapping.state_code, "state_id");
   assert.equal(mapping.country_code, "country_id");
   assert.equal(mapping.tags, null);
@@ -335,4 +335,147 @@ test("tooltips expose descriptions to keyboard and assistive technology", async 
   const html = renderToStaticMarkup(createElement(Button, { tip: "Preview without writing to Odoo." }, "Run dry run"));
   assert.match(html, /Preview without writing to Odoo/);
   assert.match(html, /aria-describedby=/);
+});
+
+test("Contacts mobile can share the phone target without a disabled option", async () => {
+  const { ColumnMappingReview } = await server.ssrLoadModule("/src/components/ColumnMappingReview.tsx");
+  const headers = ["name", "phone", "mobile"];
+  const mapping = { name: "name", phone: "phone", mobile: "phone" };
+  assert.equal(fields.canAssignTarget("contacts", "phone", "mobile", { ...mapping, mobile: null }, headers), true);
+  assert.deepEqual(fields.mappingProblems(headers, mapping, "contacts").duplicates, ["phone"]);
+  const draft = { jobId: "job", dataType: "contacts", mapping, decisions: { mobile: "manual" }, phoneSource: "mobile" };
+  assert.deepEqual(fields.submissionMapping(draft), { name: "name", phone: null, mobile: "phone" });
+  const html = renderToStaticMarkup(createElement(ColumnMappingReview, {
+    headers, draft, referenceHeaders: [], confirmed: false, pending: false, onChange() {}, onConfirm() {}, onBack() {},
+  }));
+  const mobile = html.split('aria-label="Odoo field for mobile"')[1].split("</select>")[0];
+  assert.match(mobile, /<option value="phone" selected="">phone/);
+  assert.doesNotMatch(mobile, /<option[^>]*value="phone"[^>]*disabled/);
+  assert.ok(html.includes("Shared / Already mapped"));
+  assert.equal(fields.canAssignTarget("products", "name", "other", { name: "name" }, ["name", "other"]), true);
+});
+
+test("validation actions place one continue after the issues table", async () => {
+  const { ValidationActions, ValidationFooter } = await server.ssrLoadModule("/src/components/ValidationActions.tsx");
+  const top = renderToStaticMarkup(createElement(ValidationActions, {
+    pending: false, ready: true, validated: true, onBack() {}, onValidate() {},
+  }));
+  const footer = renderToStaticMarkup(createElement(ValidationFooter, {
+    contacts: true, hasErrors: true, disabled: false, onContinue() {},
+  }));
+  const page = top + "<table>Validation issues</table>" + footer;
+  assert.match(top, /← Back/);
+  assert.match(top, /Run validation again/);
+  assert.doesNotMatch(top, /Continue to dry run/);
+  assert.equal((page.match(/Continue to dry run/g) ?? []).length, 1);
+  assert.ok(page.indexOf("Continue to dry run") > page.indexOf("</table>"));
+  assert.match(footer, /You can still continue. Dry run will show which rows can be imported/);
+});
+
+test("normalization orders companies and preserves role-specific values for all roles", async () => {
+  const { normalizePartners } = await server.ssrLoadModule("/src/utils/normalizePartners.ts");
+  const rows = [
+    { name: " Alex ", is_company: "yes", parent_name: "  ACME   LTD ", partner_role: "", phone: " +1 202-555-0101 ", mobile: "123" },
+    { name: "Acme Ltd", is_company: "company", parent_name: "", partner_role: "buyer", phone: "", mobile: "" },
+    { name: "Solo", is_company: "individual", parent_name: "", partner_role: "supplier", phone: "", mobile: "" },
+  ];
+  const original = structuredClone(rows);
+  const headers = Object.keys(rows[0]);
+  for (const role of ["contact", "customer", "vendor", "both"]) {
+    const result = normalizePartners(rows, headers, role);
+    assert.deepEqual(result.rows.map(row => row.name), ["Acme Ltd", "Alex", "Solo"]);
+    assert.equal(result.rows[0].is_company, "TRUE");
+    assert.equal(result.rows[1].is_company, "FALSE");
+    assert.equal(result.rows[1].company_type, "person");
+    assert.equal(result.rows[1].parent_name, "Acme Ltd");
+    assert.equal(result.rows[1].partner_role, role);
+    assert.equal(result.rows[0].partner_role, "customer");
+    assert.equal(result.rows[2].partner_role, "vendor");
+    assert.equal(result.rows[1].phone, "+12025550101");
+    assert.equal(result.rows[1].mobile, "123");
+    assert.equal(result.counts.defaulted, 1);
+    assert.equal(result.counts.conflicts, role === "customer" || role === "vendor" ? 1 : 0);
+    assert.deepEqual(result.originalRows, original);
+  }
+  assert.deepEqual(rows, original);
+});
+
+test("aliases, conflicts and ambiguous or missing parents are reported without guessing", async () => {
+  const { normalizePartners } = await server.ssrLoadModule("/src/utils/normalizePartners.ts");
+  const rows = [
+    { name: "ACME", company_type: "company", parent_name: "", partner_role: "c+v" },
+    { name: "acme", company_type: "company", parent_name: "", partner_role: "general" },
+    { name: "Child", company_type: "person", parent_name: "Acme", partner_role: "seller" },
+    { name: "Other", company_type: "person", parent_name: "Missing", partner_role: "client" },
+  ];
+  const result = normalizePartners(rows, Object.keys(rows[0]), "both");
+  assert.deepEqual(result.rows.map(row => row.partner_role), ["both", "contact", "vendor", "customer"]);
+  assert.equal(result.rows[2].parent_name, "Acme");
+  assert.equal(result.counts.review, 2);
+  assert.match(result.issues[0].message, /Ambiguous parent_name/);
+  assert.match(result.issues[1].message, /not found/);
+  const conflict = normalizePartners([{ name: "A", partner_role: "both" }], ["name", "partner_role"], "vendor");
+  assert.equal(conflict.rows[0].partner_role, "both");
+  assert.match(conflict.issues[0].message, /Role conflict/);
+});
+
+test("reset keeps original rows and file bytes intact", async () => {
+  const { normalizePartners, normalizedFile } = await server.ssrLoadModule("/src/utils/normalizePartners.ts");
+  const { PartnerNormalizer } = await server.ssrLoadModule("/src/components/PartnerNormalizer.tsx");
+  const original = new File(["name,is_company\n Alice ,yes"], "contacts.csv");
+  const rows = [{ name: " Alice ", is_company: "yes" }];
+  const result = normalizePartners(rows, ["name", "is_company"], "contact");
+  const derived = normalizedFile(original, result);
+  assert.equal(await original.text(), "name,is_company\n Alice ,yes");
+  assert.deepEqual(result.originalRows, rows);
+  assert.notEqual(await derived.text(), await original.text());
+  const html = renderToStaticMarkup(createElement(PartnerNormalizer, {
+    roleLabel: "Contact", available: true, pending: false, result, applied: true, onNormalize() {}, onUse() {}, onReset() {},
+  }));
+  assert.match(html, /Reset to original/);
+  assert.match(html, /Before → After/);
+  assert.match(html, /Needs review/);
+});
+
+test("normalization refuses ambiguous headers and extra unheaded cells", () => {
+  assert.throws(() => guidance.parsePreviewCsv("name,name\nA,B", true), /duplicate/);
+  assert.throws(() => guidance.parsePreviewCsv("name\nA,B", true), /without a header/);
+});
+
+test("every mapping dropdown exposes enabled entity choices and shared targets", async () => {
+  const { ColumnMappingReview } = await server.ssrLoadModule("/src/components/ColumnMappingReview.tsx");
+  for (const dataType of ["contacts", "products"]) {
+    const headers = ["name", "phone", "mobile"];
+    const draft = { jobId: "job", dataType, mapping: { name: "name", phone: dataType === "contacts" ? "phone" : null, mobile: null }, decisions: {} };
+    const html = renderToStaticMarkup(createElement(ColumnMappingReview, {
+      headers, draft, referenceHeaders: [], confirmed: false, pending: false, onChange() {}, onConfirm() {}, onBack() {},
+    }));
+    const selects = html.split("<select").slice(1).map(part => part.split("</select>")[0]);
+    assert.equal(selects.length, headers.length);
+    const expected = fields.dropdownFields(dataType);
+    for (const select of selects) {
+      for (const field of expected) assert.ok(select.includes(`value="${field}"`), field);
+      assert.match(select, /Needs review/);
+      assert.match(select, /Do not import this column/);
+      assert.doesNotMatch(select, /disabled|aria-disabled|opacity-|blur-|pointer-events-none|text-muted/);
+    }
+    if (dataType === "contacts") {
+      for (const field of ["phone", "mobile", "company_type", "is_company", "parent_name", "partner_role", "state_id", "country_id", "vat", "website", "function"]) {
+        assert.ok(expected.includes(field), field);
+      }
+      assert.ok(selects[2].includes('value="phone"') && selects[2].includes("Shared / Already mapped"));
+    }
+  }
+});
+
+test("shared targets remain selectable and submit one explicit source", () => {
+  const draft = { jobId: "job", dataType: "products", mapping: { Name: "name", A: "description", B: "description" },
+    decisions: {}, preferredSources: { description: "B" } };
+  assert.equal(fields.canAssignTarget("products", "description"), true);
+  assert.deepEqual(fields.sharedTargets(Object.keys(draft.mapping), draft.mapping, "products"), [["description", ["A", "B"]]]);
+  assert.deepEqual(fields.submissionMapping(draft), { Name: "name", A: null, B: "description" });
+  assert.deepEqual(fields.submissionMapping({ ...draft, dataType: "contacts",
+    mapping: { name: "name", phone: "phone", mobile: "mobile" }, preferredSources: { phone: "mobile" } }),
+    { name: "name", phone: null, mobile: "phone" });
+  assert.deepEqual(fields.mappingProblems(["name", "web"], { name: "name", web: "website" }, "contacts").invalid, ["website"]);
 });

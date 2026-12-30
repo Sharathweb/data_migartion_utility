@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { Tooltip } from "./Tooltip";
 import { Button } from "./AppShell";
-import { autoMapping, mappingProblems, mappingStatus, targetFields, type MappingDecision, type MappingDraft } from "../utils/fieldMapping";
+import { canAssignTarget, dropdownFields, sharedTargets, wireTarget, autoMapping, mappingProblems, mappingStatus, targetFields, type MappingDecision, type MappingDraft } from "../utils/fieldMapping";
 import { isMobileHeader } from "../utils/partnerImport";
 import { parentReferenceWarnings } from "../utils/partnerGuidance";
 
@@ -29,15 +29,21 @@ export function ColumnMappingReview({ headers, draft, referenceHeaders, focusCat
       categoryRef.current.scrollIntoView({ block: "center", behavior: "smooth" });
     }
   }, [focusCategory, categoryHeader]);
-  const fields = targetFields(draft.dataType);
+  const fields = dropdownFields(draft.dataType);
+  const supportedFields = targetFields(draft.dataType);
   const auto = autoMapping(headers, draft.dataType);
   const problems = mappingProblems(headers, draft.mapping, draft.dataType);
-  const blocked = !fields.length || !!(problems.missing.length || problems.duplicates.length || problems.invalid.length || problems.duplicateHeaders.length);
+  const blocked = !fields.length || !!(problems.missing.length || problems.invalid.length || problems.duplicateHeaders.length);
   const mobile = draft.dataType === "contacts" ? headers.filter(isMobileHeader) : [];
   const unmappedMobile = mobile.filter(header => !draft.mapping[header]);
   const parentWarnings = draft.dataType === "contacts" ? parentReferenceWarnings(draft.mapping, referenceHeaders) : [];
   const hasParentMapping = draft.dataType === "contacts" && Object.values(draft.mapping).includes("parent_id");
   const phoneTaken = headers.some(header => draft.mapping[header] === "phone");
+  const shared = sharedTargets(headers, draft.mapping, draft.dataType);
+  const preferredSource = (field: string, sources: string[]) => {
+    const preferred = draft.preferredSources?.[field] ?? (field === "phone" ? draft.phoneSource : undefined);
+    return preferred && sources.includes(preferred) ? preferred : sources[0];
+  };
   const rows = headers.map((header, index) => ({
     header, index, status: mappingStatus(header, draft, auto, confirmed, problems.duplicates),
   })).filter(row => filter === "all" || row.status === "Needs review");
@@ -64,14 +70,28 @@ export function ColumnMappingReview({ headers, draft, referenceHeaders, focusCat
             const value = event.target.value;
             if (value === "__ignore") change(header, null, "ignored");
             else if (!value) change(header, null);
-            else if (fields.includes(value) && !headers.some(other => other !== header && draft.mapping[other] === value)) change(header, value, "manual");
+            else if (canAssignTarget(draft.dataType, value)) change(header, value, "manual");
           }}>
           <option value="">Needs review — do not import</option>
           <option value="__ignore">Do not import this column</option>
-          {fields.map(field => <option key={field} value={field}
-            disabled={headers.some(other => other !== header && draft.mapping[other] === field)}>{field}{problems.missing.includes(field) ? " · required" : ""}</option>)}
+          {fields.map(field => {
+            const target = wireTarget(draft.dataType, field);
+            const alreadyMapped = headers.some(other => other !== header && draft.mapping[other]
+              && wireTarget(draft.dataType, draft.mapping[other]!) === target);
+            return <option key={field} value={field}>{field}{target !== field ? ` · maps to ${target}` : ""}{problems.missing.includes(target) ? " · required" : ""}
+              {alreadyMapped ? " · Shared / Already mapped" : ""}
+              {!supportedFields.includes(target) ? " · API unsupported" : ""}
+            </option>;
+          })}
         </select>
         <span className={`mapping-status ${status.toLowerCase().replaceAll(" ", "-")}`}>{status}</span>
+        {draft.mapping[header] && wireTarget(draft.dataType, draft.mapping[header]!) !== draft.mapping[header] && <small className="mapping-alias-note">
+          Sends {wireTarget(draft.dataType, draft.mapping[header]!)} to the current import API.
+        </small>}
+        {shared.filter(([, sources]) => sources.includes(header)).map(([field, sources]) => <div className="shared-target-note" key={field}>
+          <span className="mapping-status">Shared / Already mapped</span> {field} is shared by {sources.join(", ")}.
+          Only {preferredSource(field, sources)} will be sent to Odoo.
+        </div>)}
         {draft.dataType === "contacts" && draft.mapping[header] === "category_id" && <div className="notice warning mapping-row-warning" role="note">
           <span>!</span><div>Missing tags in Odoo will skip the entire row; unmap Tags unless all values already exist in Odoo.
             <Button variant="secondary" onClick={() => change(header, null, "ignored")}>Skip / Unmap</Button></div>
@@ -82,8 +102,8 @@ export function ColumnMappingReview({ headers, draft, referenceHeaders, focusCat
     {mobile.length > 0 && <div className="notice warning" role="note"><span>!</span><div>
       <strong>Mobile columns need review</strong>
       <p>Odoo 19 <code>res.partner</code> has no separate <code>mobile</code> field. Map it to <code>phone</code> manually or rename the column to phone if appropriate.
-        {phoneTaken && !!unmappedMobile.length && " Unmap the current phone column first to use phone here."}</p>
-      {!phoneTaken && unmappedMobile.length === 1 && <Button variant="secondary" onClick={() => change(unmappedMobile[0], "phone", "manual")}>Map {unmappedMobile[0]} to phone</Button>}
+        {phoneTaken && !!unmappedMobile.length && " Selecting phone for mobile will use mobile as the phone source."}</p>
+      {unmappedMobile.length === 1 && <Button variant="secondary" onClick={() => change(unmappedMobile[0], "phone", "manual")}>Map {unmappedMobile[0]} to phone</Button>}
     </div></div>}
     {parentWarnings.length > 0 && <div className="notice warning" role="note"><span>!</span><div>
       <strong>Review parent company mapping</strong>
@@ -95,8 +115,8 @@ export function ColumnMappingReview({ headers, draft, referenceHeaders, focusCat
     </div></div>}
     {blocked && <div className="notice warning" role="alert"><span>!</span><div><strong>Resolve mapping problems before continuing</strong>
       {!!problems.missing.length && <p>Required fields missing - {problems.missing.join(", ")}.</p>}
-      {!!problems.duplicates.length && <p>Duplicate targets - {problems.duplicates.join(", ")}.</p>}
-      {!!problems.invalid.length && <p>Fields outside this data type - {problems.invalid.join(", ")}.</p>}
+
+      {!!problems.invalid.length && <p>The current import API does not support {problems.invalid.join(", ")}. Choose a supported field or do not import this column.</p>}
       {!!problems.duplicateHeaders.length && <p>Duplicate spreadsheet headers must be renamed in the file - {problems.duplicateHeaders.join(", ")}.</p>}
     </div></div>}
     <label className="checkbox-card"><input type="checkbox" checked={reviewed} onChange={event => setReviewed(event.target.checked)} />

@@ -48,7 +48,7 @@ export function hasMissingParentMessage(messages: string[]) {
 }
 
 // Read quoted CSV cells, including embedded newlines.
-export function parsePreviewCsv(source: string): ImportSampleRow[] {
+export function parsePreviewCsv(source: string, strictHeaders = false): ImportSampleRow[] {
   const rows: string[][] = [];
   let row: string[] = [], cell = "", quoted = false;
   const input = source.replace(/^\uFEFF/, "");
@@ -64,6 +64,12 @@ export function parsePreviewCsv(source: string): ImportSampleRow[] {
     } else cell += ch;
   }
   if (cell || row.length) { row.push(cell); rows.push(row); }
-  const headers = rows.shift() ?? [];
+  const headers = (rows.shift() ?? []).map(h => h.trim());
+  if (strictHeaders && (headers.some(h => !h) || new Set(headers).size !== headers.length)) {
+    throw new Error("Rename empty or duplicate spreadsheet headers before normalizing.");
+  }
+  if (strictHeaders && rows.some(values => values.slice(headers.length).some(Boolean))) {
+    throw new Error("A row contains values without a header. Name every column before normalizing.");
+  }
   return rows.filter(values => values.some(Boolean)).map(values => Object.fromEntries(headers.map((header, i) => [header.trim(), values[i] ?? ""])));
 }

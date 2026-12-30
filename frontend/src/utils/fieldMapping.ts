@@ -29,10 +29,32 @@ export interface MappingDraft {
   dataType: string;
   mapping: Record<string, string | null>;
   decisions: Record<string, MappingDecision>;
+  phoneSource?: string;
+  preferredSources?: Record<string, string>;
 }
 
 export function targetFields(dataType: string): readonly string[] {
   return dataType === "contacts" ? PARTNER_FIELDS : dataType === "products" ? PRODUCT_FIELDS : [];
+}
+
+// These additional choices are shown for discovery. The current API supports
+// parent_id and phone as the wire targets for the two corresponding aliases.
+const CONTACT_DISPLAY_FIELDS = ["is_company", "parent_name", "mobile", "website", "function"];
+export function dropdownFields(dataType: string): readonly string[] {
+  return dataType === "contacts" ? [...targetFields(dataType), ...CONTACT_DISPLAY_FIELDS] : targetFields(dataType);
+}
+export function wireTarget(dataType: string, field: string): string {
+  if (dataType === "contacts" && field === "parent_name") return "parent_id";
+  if (dataType === "contacts" && field === "mobile") return "phone";
+  return field;
+}
+export function sharedTargets(headers: string[], mapping: Record<string, string | null>, dataType: string) {
+  const groups: Record<string, string[]> = {};
+  for (const header of headers) {
+    const field = mapping[header];
+    if (field) (groups[wireTarget(dataType, field)] ??= []).push(header);
+  }
+  return Object.entries(groups).filter(([, sources]) => sources.length > 1);
 }
 
 export function requiredTargets(dataType: string): readonly string[] {
@@ -48,7 +70,7 @@ export function mappingProblems(headers: string[], mapping: Record<string, strin
   const counts = new Map<string, number>();
   for (const header of headers) {
     const field = mapping[header];
-    if (field) counts.set(field, (counts.get(field) ?? 0) + 1);
+    if (field) { const target = wireTarget(dataType, field); counts.set(target, (counts.get(target) ?? 0) + 1); }
   }
   return {
     missing: requiredTargets(dataType).filter(field => !counts.has(field)),
@@ -64,7 +86,7 @@ export function autoMapping(headers: string[], dataType: string): Record<string,
   const exact = new Map(fields.map(field => [normalize(field), field]));
   const normalizedAliases = new Map(Object.entries(aliases).map(([header, field]) => [normalize(header), field]));
   const candidates = headers.map(header => {
-    if (dataType === "contacts" && isMobileHeader(header)) return null;
+    if (dataType === "contacts" && (isMobileHeader(header) || normalize(header) === "parent ref")) return null;
     const key = normalize(header);
     const field = exact.get(key) ?? normalizedAliases.get(key) ?? null;
     if (dataType === "contacts" && field === "category_id") return null;
@@ -91,7 +113,7 @@ export function initialMapping(job: Pick<JobState, "id" | "data_type" | "headers
 
 export function mappingStatus(header: string, draft: MappingDraft, auto: Record<string, string | null>, confirmed: boolean, duplicates: string[]): MappingStatus {
   const field = draft.mapping[header];
-  if (field && duplicates.includes(field)) return "Needs review";
+  if (field && duplicates.includes(wireTarget(draft.dataType, field))) return "Mapped manually";
   if (draft.decisions[header] === "ignored") return "Ignored";
   if (field && draft.decisions[header] === "manual") return "Mapped manually";
   if (field) return field === auto[header] ? "Auto-matched" : "Mapped manually";
@@ -100,4 +122,24 @@ export function mappingStatus(header: string, draft: MappingDraft, auto: Record<
 
 export function isKnownDataType(value: string): value is ImportDataType {
   return value === "products" || value === "contacts";
+}
+
+// The API accepts one source per target. Shared selections explicitly use the
+// most recently selected source; the mapping UI displays that choice.
+export function submissionMapping(draft: MappingDraft): Record<string, string | null> {
+  const headers = Object.keys(draft.mapping);
+  const groups = sharedTargets(headers, draft.mapping, draft.dataType);
+  return Object.fromEntries(headers.map(header => {
+    const field = draft.mapping[header];
+    if (!field) return [header, null];
+    const target = wireTarget(draft.dataType, field);
+    const sources = groups.find(([key]) => key === target)?.[1];
+    const preferred = draft.preferredSources?.[target] ?? (target === "phone" ? draft.phoneSource : undefined);
+    const selected = sources && preferred && sources.includes(preferred) ? preferred : sources?.[0];
+    return [header, sources && header !== selected ? null : target];
+  }));
+}
+
+export function canAssignTarget(dataType: string, field: string) {
+  return dropdownFields(dataType).includes(field);
 }
